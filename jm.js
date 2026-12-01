@@ -88,7 +88,9 @@ class JmSession {
   constructor() {
     /** @type {string[]} */
     this.hosts = JM.apiSeeds.slice();
-    this.hostCursor = 0;
+    // 上次成功的线路下标；null 表示从用户选择的线路开始。
+    /** @type {number | null} */
+    this.hostCursor = null;
     this.imageBase = JM.imageSeed;
     this.appVersion = JM.appVersion;
     /** @type {Promise<void> | null} */
@@ -100,9 +102,14 @@ class JmSession {
     this.favoritePaginationOrder = '';
   }
 
-  baseHost() {
+  /** 用户在“线路”设置中选择的 API 线路下标，越界时回到线路 1。 */
+  preferredHostIndex() {
     const index = Number(Hazuki.settings.get('apiDomain') ?? '1') - 1;
-    return this.hosts[index] || this.hosts[0] || JM.apiSeeds[0];
+    return Number.isInteger(index) && index >= 0 && index < this.hosts.length ? index : 0;
+  }
+
+  baseHost() {
+    return this.hosts[this.preferredHostIndex()] || this.hosts[0] || JM.apiSeeds[0];
   }
 
   baseHeaders() {
@@ -174,16 +181,22 @@ class JmSession {
    * @param {'GET' | 'POST'} method
    * @param {string} path
    * @param {Record<string, unknown>} [values]
+   * @param {(data: any) => boolean} [accept] 返回 false 时视为该线路数据不可用并换下一条线路
    * @returns {Promise<any>}
    */
-  async request(method, path, values = {}) {
+  async request(method, path, values = {}, accept) {
     const time = Math.floor(Date.now() / 1000);
     const headers = this.authHeaders(time);
     const body = this.form(values);
     /** @type {unknown} */
     let lastError = null;
+    // 所有线路都不满足 accept 时，按原样返回首个解码结果。
+    /** @type {any} */
+    let rejected;
+    let hasRejected = false;
+    const start = this.hostCursor ?? this.preferredHostIndex();
     for (let offset = 0; offset < this.hosts.length; offset += 1) {
-      const index = (this.hostCursor + offset) % this.hosts.length;
+      const index = (start + offset) % this.hosts.length;
       const host = this.hosts[index];
       /** @type {SourceHttpResponse<string>} */
       let response;
@@ -208,9 +221,18 @@ class JmSession {
         throw new Error(envelope.errorMsg || envelope.msg || 'invalid_jm_data');
       }
       const data = this.decode(envelope.data, time + JM.dataSecret);
+      if (accept && !accept(data)) {
+        if (!hasRejected) {
+          hasRejected = true;
+          rejected = data;
+        }
+        Hazuki.log('JM host ' + host + ' returned unusable data for ' + path.split('?')[0], 'warn');
+        continue;
+      }
       this.hostCursor = index;
       return data;
     }
+    if (hasRejected) return rejected;
     throw lastError || new Error('JM network unavailable');
   }
 
@@ -225,7 +247,7 @@ class JmSession {
         );
         if (!hosts.length) throw new Error('invalid_jm_domains');
         this.hosts = hosts.slice(0, 4);
-        this.hostCursor = 0;
+        this.hostCursor = null;
         return;
       } catch (error) {
         Hazuki.log('JM domain source failed: ' + String(error), 'warn');
@@ -275,10 +297,10 @@ class JmSession {
     }
   }
 
-  /** @param {string} path */
-  async get(path) {
+  /** @param {string} path @param {(data: any) => boolean} [accept] */
+  async get(path, accept) {
     await this.maybeCheckIn();
-    return this.request('GET', path);
+    return this.request('GET', path, {}, accept);
   }
 
   /** @param {string} path @param {Record<string, unknown>} values */
@@ -1018,6 +1040,8 @@ const JM_SETTINGS = {
   apiDomain: {
     location: 'lines',
     onChanged: async () => {
+      // 切换线路后放弃上次成功的线路，下一次请求从新选择的线路开始。
+      runtime.hostCursor = null;
       await runtime.refreshImageHost();
     },
     title: 'Api Domain',
@@ -1073,7 +1097,7 @@ const JM_SETTINGS = {
 const source = {
   id: 'jm',
   name: 'JMComic',
-  version: '2.9.1',
+  version: '2.9.2',
   apiVersion: 1,
 
   async init() {
@@ -1357,7 +1381,11 @@ const source = {
       };
     },
     loadEp: async (comicId, chapterId) => {
-      const data = await runtime.get('/chapter?' + runtime.form({ id: chapterId }));
+      // 部分线路会返回 images 为空的章节数据，此时换线路重试。
+      const data = await runtime.get(
+        '/chapter?' + runtime.form({ id: chapterId }),
+        (value) => asArray(value?.images).length > 0,
+      );
       return {
         images: asArray(data.images).map((name) =>
           runtime.image('/media/photos/' + encodeURIComponent(chapterId) + '/' + name),
